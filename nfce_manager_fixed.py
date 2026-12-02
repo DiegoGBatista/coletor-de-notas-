@@ -777,6 +777,9 @@ class ListadorNFCe:
             "usar_ssl": SMTP_USAR_SSL_FIXO,
             "tema_escuro": False,
             "pasta_xml": PASTA_PADRAO_XML,
+            # novos na versão 3.6: de onde buscar os XMLs
+            "origem": "maquina",            # "maquina" (pasta deste computador) ou "servidor" (pasta de rede)
+            "pasta_xml_servidor": "",       # ex.: \\\\SERVIDOR\\CUSTODIA\\NFCE\\XML
             # novos na versão 3.5
             "pasta_xml_cancelados": "",     # opcional: outra pasta onde ficam as canceladas
             "buscar_subpastas": True,       # procura também dentro das subpastas
@@ -1011,7 +1014,7 @@ class ListadorNFCe:
     def ao_fechar(self):
         if hasattr(self, "entry_pasta"):
             try:
-                self.config["pasta_xml"] = self.entry_pasta.get().strip()
+                self._gravar_pasta_atual()
             except Exception:
                 pass
         self.salvar_config()
@@ -1188,15 +1191,23 @@ class ListadorNFCe:
             ctk.CTkLabel(col, text=rotulo, text_color=P.TEXT_SUB, font=self._fonte(10, "bold")).pack(anchor="w")
             return col
 
-        col_pasta = coluna("PASTA DOS XMLS")
+        col_pasta = coluna("DE ONDE BUSCAR OS XMLS")
         col_pasta.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.seg_origem = ctk.CTkSegmentedButton(
+            col_pasta, values=["Esta máquina", "Servidor"], command=self._trocar_origem, height=28,
+            fg_color=P.SURFACE_2, selected_color=P.ACCENT, selected_hover_color=P.ACCENT_HV,
+            unselected_color=P.SURFACE_2, unselected_hover_color=P.BORDER, text_color=P.TEXT,
+            font=self._fonte(11, "bold"))
+        self.seg_origem.pack(anchor="w", pady=(4, 0))
+        self.seg_origem.set("Servidor" if self.config.get("origem") == "servidor" else "Esta máquina")
         linha = ctk.CTkFrame(col_pasta, fg_color="transparent")
-        linha.pack(fill=tk.X, pady=(4, 0))
+        linha.pack(fill=tk.X, pady=(6, 0))
         self.entry_pasta = ctk.CTkEntry(linha, height=36, corner_radius=8, fg_color=P.INPUT, border_color=P.BORDER,
                                         text_color=P.TEXT, font=self._fonte(12),
                                         placeholder_text="Ex.: C:\\CUSTODIA\\NFCE\\XML")
         self.entry_pasta.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
-        self.entry_pasta.insert(0, self.config.get("pasta_xml", ""))
+        self.entry_pasta.insert(0, self._pasta_da_origem())
+        self._atualizar_placeholder_origem()
         ctk.CTkButton(linha, text="Procurar", width=84, height=36, corner_radius=8, command=self.selecionar_pasta,
                       fg_color=P.SURFACE, hover_color=P.SURFACE_2, text_color=P.TEXT, border_width=1,
                       border_color=P.BORDER, font=self._fonte(12, "bold")).pack(side=tk.LEFT)
@@ -1479,12 +1490,43 @@ class ListadorNFCe:
                 return str(cand)
         raise FileNotFoundError("Não foi possível localizar a pasta Desktop: " + str(Path.home()))
 
+    # --- origem dos XMLs: esta máquina x servidor (pasta de rede) -------------------
+    def _origem(self):
+        return "servidor" if self.config.get("origem") == "servidor" else "maquina"
+
+    def _chave_pasta(self):
+        return "pasta_xml_servidor" if self._origem() == "servidor" else "pasta_xml"
+
+    def _pasta_da_origem(self):
+        return self.config.get(self._chave_pasta(), "") or ""
+
+    def _gravar_pasta_atual(self):
+        self.config[self._chave_pasta()] = self.entry_pasta.get().strip()
+
+    def _atualizar_placeholder_origem(self):
+        try:
+            self.entry_pasta.configure(placeholder_text=(
+                "Ex.: \\\\SERVIDOR\\CUSTODIA\\NFCE\\XML  (caminho de rede)" if self._origem() == "servidor"
+                else "Ex.: C:\\CUSTODIA\\NFCE\\XML"))
+        except Exception:
+            pass
+
+    def _trocar_origem(self, valor):
+        """Troca entre 'Esta máquina' e 'Servidor', guardando o caminho de cada um."""
+        self._gravar_pasta_atual()
+        self.config["origem"] = "servidor" if valor == "Servidor" else "maquina"
+        self.entry_pasta.delete(0, tk.END)
+        texto = self._pasta_da_origem()
+        if texto:
+            self.entry_pasta.insert(0, texto)
+        self._atualizar_placeholder_origem()
+
     def selecionar_pasta(self):
         pasta = filedialog.askdirectory(initialdir=self.entry_pasta.get().strip() or None)
         if pasta:
             self.entry_pasta.delete(0, tk.END)
             self.entry_pasta.insert(0, os.path.normpath(pasta))
-            self.config["pasta_xml"] = self.entry_pasta.get().strip()
+            self._gravar_pasta_atual()
 
     def _mes_ano(self):
         """Devolve (numero_do_mes, nome_do_mes, ano) conforme os seletores da tela."""
@@ -1543,7 +1585,7 @@ class ListadorNFCe:
         except ValueError as e:
             messagebox.showwarning("Números das notas", str(e) + "\n\nUse assim: 1050, 1060-1080, 1100")
             return
-        self.config["pasta_xml"] = pasta
+        self._gravar_pasta_atual()
         if hasattr(self, "entry_smtp"):
             self._ler_campos_config()
         extra = (self.config.get("pasta_xml_cancelados") or "").strip()
@@ -1572,7 +1614,15 @@ class ListadorNFCe:
             if not pasta or not os.path.exists(pasta):
                 def _erro():
                     dlg.fechar()
-                    messagebox.showerror("Erro", "Pasta não encontrada")
+                    if self._origem() == "servidor":
+                        messagebox.showerror(
+                            "Servidor não acessível",
+                            "Não foi possível acessar:\n" + (pasta or "(caminho vazio)") +
+                            "\n\nConfira:\n• se o caminho está certo (ex.: \\\\SERVIDOR\\CUSTODIA\\NFCE\\XML)\n"
+                            "• se este computador está ligado à rede\n"
+                            "• se a pasta está compartilhada e você tem permissão de leitura")
+                    else:
+                        messagebox.showerror("Erro", "Pasta não encontrada")
                     _restaurar()
                 self.root.after(0, _erro)
                 return
