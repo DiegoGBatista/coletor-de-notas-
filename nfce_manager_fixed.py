@@ -324,6 +324,12 @@ def resumo_por_tipo(arquivos):
     return r
 
 
+def _xml_valido_nome(nome):
+    """True para .xml que devem ser listados. Ignora os recibos '...-pro-rec.xml'."""
+    n = nome.lower()
+    return n.endswith(".xml") and not n.endswith("-pro-rec.xml")
+
+
 def numero_da_chave(chave):
     """Número da nota (nNF) extraído da chave de 44 dígitos. None se não der."""
     if chave and len(chave) == 44 and chave.isdigit():
@@ -1582,11 +1588,11 @@ class ListadorNFCe:
                 if recursivo:
                     for diretorio, _subs, nomes in os.walk(raiz):
                         for nome in nomes:
-                            if nome.lower().endswith(".xml"):
+                            if _xml_valido_nome(nome):
                                 candidatos.append(os.path.join(diretorio, nome))
                 else:
                     for nome in os.listdir(raiz):
-                        if nome.lower().endswith(".xml"):
+                        if _xml_valido_nome(nome):
                             candidatos.append(os.path.join(raiz, nome))
 
             # 2) filtra por mês/ano e classifica
