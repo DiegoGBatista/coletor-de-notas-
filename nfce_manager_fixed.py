@@ -7,7 +7,7 @@ Lista os XMLs de NFC-e de uma pasta, por mês/ano, e permite:
   - gerar um relatório em PDF,
   - enviar os XMLs por e-mail (ZIPs divididos em partes, se necessário).
 
-NOVIDADE (versão 3.5): as notas AUTORIZADAS e as CANCELADAS são separadas.
+NOVIDADE (versão 3.6): as notas AUTORIZADAS e as CANCELADAS são separadas.
   - A busca também reconhece as canceladas (evento de cancelamento, cStat 135/155).
   - O ZIP exportado traz as pastas "Autorizadas" e "Canceladas".
   - O e-mail envia ZIPs separados: um conjunto só de autorizadas e outro só de canceladas.
@@ -81,8 +81,8 @@ SMTP_SERVIDOR_FIXO = "smtp.gmail.com"
 SMTP_PORTA_FIXA = 587
 SMTP_USAR_SSL_FIXO = True
 
-APP_VERSION = "3.5"
-GITHUB_REPO = "luuiz224/coletor-notas-fiscais"
+APP_VERSION = "3.6"
+GITHUB_REPO = "DiegoGBatista/coletor-de-notas-"
 APP_MUTEX_NAME = "ColetorNotasFiscaisMutex"
 _mutex_handle = None
 

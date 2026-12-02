@@ -1,4 +1,4 @@
-﻿COLETOR DE NOTAS FISCAIS - versão 3.5
+﻿COLETOR DE NOTAS FISCAIS - versão 3.6
 =====================================
 
 SEM INSTALAR NADA NO SEU COMPUTADOR

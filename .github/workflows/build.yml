@@ -54,10 +54,21 @@ jobs:
           name: Coletor_de_Notas_Fiscais_Setup
           path: Output/Coletor_de_Notas_Fiscais_Setup.exe
 
-      # Só quando você cria uma versão (tag v3.1, v3.2...): publica o instalador numa "release",
-      # que é o que a verificação de atualização do próprio programa consulta.
+      # Publica o instalador numa "release" com o número da versão do programa
+      # (APP_VERSION em nfce_manager_fixed.py). É essa release que a verificação de
+      # atualização do próprio programa consulta. Rodar de novo na mesma versão só troca o arquivo.
+      - name: Ler a versão do programa
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path nfce_manager_fixed.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
+          "versao=$v" >> $env:GITHUB_OUTPUT
+
       - name: Publicar release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.ver.outputs.versao }}
+          name: Versão ${{ steps.ver.outputs.versao }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
           files: Output/Coletor_de_Notas_Fiscais_Setup.exe
