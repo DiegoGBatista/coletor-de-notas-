@@ -26,6 +26,7 @@ py -m PyInstaller --noconfirm --clean --onedir --windowed ^
   --add-data "logo_automacao2000.png;." ^
   --collect-all customtkinter ^
   --collect-all reportlab ^
+  --collect-all pymssql ^
   --hidden-import certifi ^
   nfce_manager_fixed.py || (echo Falha no PyInstaller. & pause & exit /b 1)
 

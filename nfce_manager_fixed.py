@@ -31,6 +31,8 @@ import random
 import sys
 import shutil
 import unicodedata
+import re
+import base64
 import traceback
 import socket
 import math
@@ -358,6 +360,106 @@ def parsear_numeros(texto):
             a, b = b, a
         faixas.append((a, b))
     return faixas or None
+
+
+# ----------------------------------------------------------------------------
+# Banco de dados do emissor fiscal (SQL Server) — usado em "Conciliar com Banco"
+# ----------------------------------------------------------------------------
+def _ident(nome):
+    """Valida e protege o nome de tabela/coluna ([dbo].[tabela]). Só letras, números e _ ."""
+    nome = (nome or "").strip()
+    partes = nome.split(".")
+    if not nome or not all(re.fullmatch(r"[A-Za-z0-9_]+", p) for p in partes):
+        raise ValueError("Nome de tabela/coluna inválido: '" + nome + "'. Use só letras, números e _.")
+    return ".".join("[" + p + "]" for p in partes)
+
+
+def conectar_banco(cfg):
+    """Abre a conexão com o SQL Server. Devolve (conexao, marcador_de_parametro)."""
+    servidor = str(cfg.get("db_servidor", "")).strip() or "localhost"
+    porta = int(cfg.get("db_porta") or 1433)
+    banco = str(cfg.get("db_nome", "")).strip()
+    usuario = str(cfg.get("db_usuario", "")).strip()
+    senha = str(cfg.get("db_senha", ""))
+    try:
+        import pymssql
+        conn = pymssql.connect(server=servidor, port=str(porta), user=usuario, password=senha,
+                               database=banco, login_timeout=10, timeout=120, charset="UTF-8")
+        return conn, "%s"
+    except ImportError:
+        pass
+    try:
+        import pyodbc
+    except ImportError:
+        raise RuntimeError("Driver do banco não encontrado (pymssql/pyodbc). Reinstale o programa.")
+    drivers = [d for d in pyodbc.drivers() if "SQL Server" in d]
+    if not drivers:
+        raise RuntimeError("Nenhum driver ODBC do SQL Server instalado neste computador.")
+    drivers.sort(reverse=True)
+    cs = ("DRIVER={" + drivers[0] + "};SERVER=" + servidor + "," + str(porta) + ";DATABASE=" + banco +
+          ";UID=" + usuario + ";PWD=" + senha + ";TrustServerCertificate=yes;")
+    return pyodbc.connect(cs, timeout=10), "?"
+
+
+def consultar_notas_banco(cfg, conn, ph, mes, ano):
+    """Notas do mês/ano no banco: [{'numero','serie','chave','data','valor','caminho'}]."""
+    c = cfg
+    ini = datetime(int(ano), int(mes), 1)
+    fim = datetime(int(ano) + (int(mes) == 12), 1 if int(mes) == 12 else int(mes) + 1, 1)
+    cols = [_ident(c["db_col_numero"]), _ident(c["db_col_serie"]), _ident(c["db_col_chave"]),
+            _ident(c["db_col_data"]), _ident(c["db_col_valor"])]
+    usa_caminho = c.get("db_modo") == "caminho"
+    if usa_caminho:
+        cols.append(_ident(c["db_col_caminho"]))
+    dcol = _ident(c["db_col_data"])
+    sql = ("SELECT " + ", ".join(cols) + " FROM " + _ident(c["db_tab_cab"]) +
+           " WHERE " + dcol + " >= " + ph + " AND " + dcol + " < " + ph)
+    cur = conn.cursor()
+    try:
+        cur.execute(sql, (ini, fim))
+        linhas = cur.fetchall()
+    finally:
+        cur.close()
+    notas = []
+    for r in linhas:
+        chave = re.sub(r"\D", "", str(r[2] or ""))
+        if len(chave) != 44:
+            continue
+        notas.append({"numero": r[0], "serie": r[1], "chave": chave, "data": r[3], "valor": r[4],
+                      "caminho": (str(r[5]).strip() if usa_caminho and r[5] else None)})
+    return notas
+
+
+def xml_do_banco(cfg, conn, ph, nota):
+    """Devolve os bytes do XML de uma nota (modo base64 no banco, ou cópia do arquivo)."""
+    if cfg.get("db_modo") == "caminho":
+        cam = nota.get("caminho")
+        if not cam or not os.path.isfile(cam):
+            raise FileNotFoundError("Arquivo não encontrado: " + str(cam))
+        with open(cam, "rb") as f:
+            return f.read()
+    sql = ("SELECT " + _ident(cfg["db_col_xml"]) + " FROM " + _ident(cfg["db_tab_conteudo"]) +
+           " WHERE " + _ident(cfg["db_col_join"]) + " = " + ph)
+    cur = conn.cursor()
+    try:
+        cur.execute(sql, (nota["numero"],))
+        linhas = cur.fetchall()
+    finally:
+        cur.close()
+    for (valor,) in linhas:
+        if not valor:
+            continue
+        bruto = valor if isinstance(valor, (bytes, bytearray)) else str(valor).encode("utf-8")
+        bruto = bytes(bruto).strip()
+        if bruto.lstrip(b"\xef\xbb\xbf").startswith(b"<"):
+            return bruto
+        try:
+            dec = base64.b64decode(bruto, validate=False)
+        except Exception:
+            continue
+        if dec.lstrip(b"\xef\xbb\xbf").startswith(b"<"):
+            return dec
+    raise ValueError("XML não encontrado no banco para a nota " + str(nota["numero"]))
 
 
 def numero_confere(numero, faixas):
@@ -777,6 +879,14 @@ class ListadorNFCe:
             "usar_ssl": SMTP_USAR_SSL_FIXO,
             "tema_escuro": False,
             "pasta_xml": PASTA_PADRAO_XML,
+            # novos na versão 3.6: banco de dados do emissor fiscal (SQL Server) para "Conciliar com Banco"
+            "db_servidor": "localhost", "db_porta": 1433, "db_nome": "DocFiscall_Premise",
+            "db_usuario": "sa", "db_senha": "",
+            "db_modo": "base64",                       # "base64" ou "caminho"
+            "db_tab_cab": "nfce_notaeletronica", "db_tab_conteudo": "nfce_notaeletronica_content",
+            "db_col_numero": "numeronota", "db_col_serie": "serie", "db_col_chave": "ChaveEletronica",
+            "db_col_data": "dataemissao", "db_col_valor": "valortotal", "db_col_join": "numeronota",
+            "db_col_xml": "XmlContent64", "db_col_caminho": "",
             # novos na versão 3.6: de onde buscar os XMLs
             "origem": "maquina",            # "maquina" (pasta deste computador) ou "servidor" (pasta de rede)
             "pasta_xml_servidor": "",       # ex.: \\\\SERVIDOR\\CUSTODIA\\NFCE\\XML
@@ -1284,6 +1394,10 @@ class ListadorNFCe:
                                           command=self.exportar_xmls_zip, fg_color=P.SURFACE_2,
                                           hover_color=P.BORDER, text_color=P.TEXT, font=self._fonte(12, "bold"))
         self.btn_exportar.pack(side=tk.RIGHT, padx=(0, 8))
+        self.btn_conciliar = ctk.CTkButton(cab, text="Conciliar com Banco", width=150, height=34, corner_radius=8,
+                                           command=self.conciliar_banco_thread, fg_color=P.SURFACE_2,
+                                           hover_color=P.BORDER, text_color=P.TEXT, font=self._fonte(12, "bold"))
+        self.btn_conciliar.pack(side=tk.RIGHT, padx=(0, 8))
         self.btn_enviar = ctk.CTkButton(cab, text="Enviar E-mail", width=118, height=34, corner_radius=8,
                                         command=self.enviar_email_thread, fg_color=P.ACCENT,
                                         hover_color=P.ACCENT_HV, text_color=P.ON_ACCENT,
@@ -1402,6 +1516,68 @@ class ListadorNFCe:
             ajuda="Para vários e-mails, separe por vírgula (ex.: um@x.com, outro@y.com).")
         self.cfg_secoes["dest"] = s
 
+        # --- Banco de Dados (SQL Server do emissor fiscal)
+        sb = ctk.CTkScrollableFrame(self.cfg_conteudo, fg_color="transparent")
+        ctk.CTkLabel(sb, text="Banco de Dados", text_color=P.TEXT, font=self._fonte(16, "bold")).pack(
+            anchor="w", padx=8, pady=(10, 0))
+        ctk.CTkLabel(sb, text='Usado em "Conciliar com Banco" para recuperar XMLs que faltam na pasta.',
+                     text_color=P.TEXT_SUB, font=self._fonte(12)).pack(anchor="w", padx=8, pady=(2, 8))
+        self.entry_db_servidor = campo(sb, "SERVIDOR", "db_servidor")
+        self.entry_db_porta = campo(sb, "PORTA", "db_porta")
+        self.entry_db_nome = campo(sb, "NOME DO BANCO", "db_nome")
+        self.entry_db_usuario = campo(sb, "USUÁRIO", "db_usuario")
+        self.entry_db_senha = campo(sb, "SENHA", "db_senha", hide=True)
+        self._campos_db = {"db_nome": self.entry_db_nome, "db_usuario": self.entry_db_usuario}
+        self._campos_db["db_tab_cab"] = campo(sb, "TABELA (CABEÇALHO)", "db_tab_cab")
+        ctk.CTkLabel(sb, text="COMO O XML FICA ARMAZENADO", text_color=P.TEXT_SUB,
+                     font=self._fonte(10, "bold")).pack(anchor="w", padx=22, pady=(14, 0))
+        self.combo_db_modo = ctk.CTkComboBox(
+            sb, values=["Base64 dentro do banco", "Caminho de arquivo"], height=36, corner_radius=8,
+            fg_color=P.INPUT, border_color=P.BORDER, button_color=P.ACCENT, button_hover_color=P.ACCENT_HV,
+            text_color=P.TEXT, font=self._fonte(12), dropdown_fg_color=P.SURFACE, dropdown_text_color=P.TEXT,
+            dropdown_hover_color=P.SURFACE_2, state="readonly")
+        self.combo_db_modo.pack(fill=tk.X, padx=22, pady=(4, 0))
+        self.combo_db_modo.set("Caminho de arquivo" if self.config.get("db_modo") == "caminho"
+                               else "Base64 dentro do banco")
+        ctk.CTkLabel(sb, text='"Base64": o XML fica embutido numa tabela separada (ex.: DocFiscall_Premise).\n'
+                              '"Caminho de arquivo": o banco só guarda onde o .xml está salvo em disco e o app '
+                              'copia o arquivo de lá — só funciona se essa pasta for acessível a partir deste '
+                              'computador.', text_color=P.TEXT_SUB, font=self._fonte(11), justify="left",
+                     wraplength=520).pack(anchor="w", padx=22, pady=(4, 0))
+        self._campos_db["db_tab_conteudo"] = campo(sb, "TABELA (CONTEÚDO/XML) — só no modo base64",
+                                                   "db_tab_conteudo")
+        ctk.CTkLabel(sb, text="Nomes de coluna (mudam conforme a versão do emissor fiscal)", text_color=P.TEXT,
+                     font=self._fonte(12, "bold")).pack(anchor="w", padx=22, pady=(16, 0))
+        self._campos_db["db_col_numero"] = campo(sb, "COLUNA NÚMERO DA NOTA", "db_col_numero")
+        self._campos_db["db_col_serie"] = campo(sb, "COLUNA SÉRIE", "db_col_serie")
+        self._campos_db["db_col_chave"] = campo(sb, "COLUNA CHAVE DE ACESSO", "db_col_chave")
+        self._campos_db["db_col_data"] = campo(sb, "COLUNA DATA DE EMISSÃO", "db_col_data")
+        self._campos_db["db_col_valor"] = campo(sb, "COLUNA VALOR TOTAL", "db_col_valor")
+        self._campos_db["db_col_join"] = campo(
+            sb, "COLUNA DE LIGAÇÃO (JOIN) — só no modo base64", "db_col_join",
+            ajuda="Coluna da tabela de conteúdo que liga com o número da nota.")
+        self._campos_db["db_col_xml"] = campo(sb, "COLUNA DO XML (BASE64)", "db_col_xml")
+        self._campos_db["db_col_caminho"] = campo(
+            sb, "COLUNA DO CAMINHO DO ARQUIVO — só no modo caminho", "db_col_caminho",
+            ajuda="Coluna da tabela de cabeçalho com o caminho do .xml no disco.")
+        ctk.CTkButton(sb, text="Testar Conexão com o Banco", height=38, corner_radius=8,
+                      command=self.testar_banco_thread, fg_color=P.SURFACE_2, hover_color=P.BORDER,
+                      text_color=P.TEXT, font=self._fonte(12, "bold")).pack(anchor="w", padx=22, pady=(16, 12))
+        self.cfg_secoes["banco"] = sb
+
+        # --- Segurança
+        s = nova_secao("Segurança", "Como suas informações são guardadas.")
+        for linha_txt in (
+                "•  A senha de aplicativo fica salva apenas neste computador, na sua pasta pessoal (%APPDATA%), "
+                "e nunca é enviada para terceiros.",
+                "•  Desmarque \"Salvar senha localmente\" em Conta de envio se preferir digitar a senha a cada uso.",
+                "•  Mantenha \"Usar SSL/TLS\" ligado para que a conexão com o servidor de e-mail seja sempre "
+                "criptografada.",
+                "•  A senha do banco de dados também fica só neste computador e é usada apenas para ler as notas."):
+            ctk.CTkLabel(s, text=linha_txt, text_color=P.TEXT_SUB, font=self._fonte(12), justify="left",
+                         wraplength=560).pack(anchor="w", padx=22, pady=(8, 0))
+        self.cfg_secoes["seguranca"] = s
+
         # --- Pastas (novo na 3.1)
         s = nova_secao("Pastas das notas", "Onde o programa procura as notas autorizadas e canceladas.")
         self.entry_pasta_cancelados = campo(
@@ -1414,7 +1590,7 @@ class ListadorNFCe:
         self.cfg_secoes["pastas"] = s
 
         # --- Atualização
-        s = nova_secao("Atualização", "Verifique se existe uma versão mais nova do programa.")
+        s = nova_secao("Sobre", "Versão do programa e atualização.")
         ctk.CTkLabel(s, text="Versão instalada: " + APP_VERSION, text_color=P.TEXT,
                      font=self._fonte(12)).pack(anchor="w", padx=22, pady=(4, 0))
         ctk.CTkButton(s, text="Verificar atualização", height=36, width=170, corner_radius=8,
@@ -1426,8 +1602,10 @@ class ListadorNFCe:
         cfg_btn("conta", "Conta de envio")
         cfg_btn("smtp", "Servidor SMTP")
         cfg_btn("dest", "Destinatários")
+        cfg_btn("banco", "Banco de Dados")
         cfg_btn("pastas", "Pastas das notas")
-        cfg_btn("atualizacao", "Atualização")
+        cfg_btn("seguranca", "Segurança")
+        cfg_btn("atualizacao", "Sobre")
         self.cfg_secao_atual = None
         self._mostrar_config_secao("conta")
 
@@ -1571,6 +1749,16 @@ class ListadorNFCe:
         c["usar_ssl"] = bool(self.var_ssl.get())
         c["pasta_xml_cancelados"] = self.entry_pasta_cancelados.get().strip()
         c["buscar_subpastas"] = bool(self.var_subpastas.get())
+        if hasattr(self, "entry_db_servidor"):
+            c["db_servidor"] = self.entry_db_servidor.get().strip()
+            try:
+                c["db_porta"] = int(self.entry_db_porta.get().strip())
+            except ValueError:
+                pass
+            for chave, ent in self._campos_db.items():
+                c[chave] = ent.get().strip()
+            c["db_senha"] = self.entry_db_senha.get()
+            c["db_modo"] = "caminho" if self.combo_db_modo.get().startswith("Caminho") else "base64"
 
     # ------------------------------------------------------------------ busca
     def buscar_arquivos_thread(self):
@@ -1679,6 +1867,7 @@ class ListadorNFCe:
                 dlg.fechar()
                 self._dlg_busca = None
                 self.arquivos_encontrados = achados
+                self._busca_feita = True
                 self.tree.delete(*self.tree.get_children())
                 for i, a in enumerate(achados):
                     tags = ["par" if i % 2 == 0 else "impar"]
@@ -2201,6 +2390,132 @@ class ListadorNFCe:
             self.root.after(0, lambda: self.btn_enviar.configure(state="normal"))
 
     # ------------------------------------------------------------------ configurações
+    # ------------------------------------------------------------------ banco de dados
+    def testar_banco_thread(self):
+        self._ler_campos_config()
+        cfg = dict(self.config)
+        self._dlg = DialogoProgresso(self.root, "Testando conexão", getattr(self, "icon_path", None),
+                                     indeterminado=True)
+        self._dlg.atualizar(0, "Conectando ao banco de dados...")
+
+        def worker():
+            try:
+                conn, ph = conectar_banco(cfg)
+                try:
+                    cur = conn.cursor()
+                    cur.execute("SELECT COUNT(*) FROM " + _ident(cfg["db_tab_cab"]))
+                    total = cur.fetchone()[0]
+                    cur.close()
+                finally:
+                    conn.close()
+                self.root.after(0, self._fechar_dlg)
+                self.root.after(0, lambda: messagebox.showinfo(
+                    "Sucesso", "Conexão com o banco OK!\n\nNotas na tabela de cabeçalho: " + str(total)))
+            except Exception as e:
+                self.root.after(0, self._fechar_dlg)
+                self.mostrar_erro("BANCO-TESTE", e, "Falha na conexão com o banco")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def conciliar_banco_thread(self):
+        """Compara as notas do banco (mês/ano da última busca) com os XMLs da pasta e
+        oferece recuperar do banco os que estão faltando."""
+        if not getattr(self, "_busca_feita", False):
+            messagebox.showwarning("Aviso", "Faça a busca de XMLs primeiro (botão Buscar XMLs).")
+            return
+        if hasattr(self, "entry_smtp"):
+            self._ler_campos_config()
+        cfg = dict(self.config)
+        pasta, _extra, mes, ano, _rec = self._busca_params
+        faixas = getattr(self, "_faixas_numeros", None)
+        chaves_pasta = {a["chave"] for a in self.arquivos_encontrados if a.get("chave")}
+        self.btn_conciliar.configure(state="disabled")
+        self._dlg = DialogoProgresso(self.root, "Conciliando com o banco", getattr(self, "icon_path", None),
+                                     indeterminado=True)
+        self._dlg.atualizar(0, "Consultando o banco de dados...")
+
+        def fim():
+            self.root.after(0, self._fechar_dlg)
+            self.root.after(0, lambda: self.btn_conciliar.configure(state="normal"))
+
+        def worker():
+            try:
+                conn, ph = conectar_banco(cfg)
+                try:
+                    notas = consultar_notas_banco(cfg, conn, ph, mes, ano)
+                finally:
+                    conn.close()
+                if faixas is not None:
+                    notas = [n for n in notas if numero_confere(numero_da_chave(n["chave"]), faixas)]
+                faltando = [n for n in notas if n["chave"] not in chaves_pasta]
+            except Exception as e:
+                fim()
+                self.mostrar_erro("BANCO-CONCILIAR", e, "Erro ao consultar o banco")
+                return
+            fim()
+
+            def perguntar():
+                if not faltando:
+                    messagebox.showinfo("Conciliação", "Tudo certo!\n\nNo banco: " + str(len(notas)) +
+                                        " nota(s) do período.\nTodas já estão na pasta.")
+                    return
+                if messagebox.askyesno(
+                        "Conciliação",
+                        "No banco: " + str(len(notas)) + " nota(s) do período.\nNa pasta: " +
+                        str(len(notas) - len(faltando)) + ".\nFaltando na pasta: " + str(len(faltando)) +
+                        "\n\nRecuperar os XMLs que faltam e salvar na pasta?\n" + pasta):
+                    self._recuperar_do_banco(cfg, faltando, pasta)
+            self.root.after(0, perguntar)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _recuperar_do_banco(self, cfg, faltando, pasta):
+        self.btn_conciliar.configure(state="disabled")
+        self._dlg = DialogoProgresso(self.root, "Recuperando XMLs do banco", getattr(self, "icon_path", None))
+        self._prog(0.0, "Recuperando XMLs...")
+
+        def worker():
+            ok, falhas, primeiro_erro = 0, 0, None
+            try:
+                conn, ph = conectar_banco(cfg)
+                try:
+                    total = len(faltando)
+                    for i, nota in enumerate(faltando, 1):
+                        try:
+                            dados = xml_do_banco(cfg, conn, ph, nota)
+                            ET.fromstring(dados)          # confere que é um XML válido
+                            destino = os.path.join(pasta, nota["chave"] + "-nfe.xml")
+                            if not os.path.exists(destino):
+                                with open(destino, "wb") as f:
+                                    f.write(dados)
+                                dt = nota["data"]
+                                if isinstance(dt, datetime):
+                                    ts = dt.timestamp()
+                                    os.utime(destino, (ts, ts))   # data do arquivo = data de emissão
+                            ok += 1
+                        except Exception as e:
+                            falhas += 1
+                            primeiro_erro = primeiro_erro or e
+                        if i % 5 == 0 or i == total:
+                            self._prog(i / total, "Recuperando XMLs... " + str(i) + " de " + str(total))
+                finally:
+                    conn.close()
+            except Exception as e:
+                self.root.after(0, self._fechar_dlg)
+                self.root.after(0, lambda: self.btn_conciliar.configure(state="normal"))
+                self.mostrar_erro("BANCO-RECUPERAR", e, "Erro ao recuperar do banco")
+                return
+
+            def concluir():
+                self._fechar_dlg()
+                self.btn_conciliar.configure(state="normal")
+                txt = "XMLs recuperados e salvos na pasta: " + str(ok)
+                if falhas:
+                    txt += "\nNão foi possível recuperar: " + str(falhas) + "\n(" + classificar_erro(primeiro_erro)[0] + ")"
+                messagebox.showinfo("Conciliação", txt)
+                if ok:
+                    self.buscar_arquivos_thread()    # atualiza a lista
+            self.root.after(0, concluir)
+        threading.Thread(target=worker, daemon=True).start()
+
     def salvar_configuracoes(self):
         self._ler_campos_config()
         self.salvar_config()

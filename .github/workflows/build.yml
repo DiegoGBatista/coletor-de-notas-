@@ -37,7 +37,7 @@ jobs:
           python -m PyInstaller --noconfirm --clean --onedir --windowed
           --name "Coletor de Notas Fiscais" --icon icon.ico
           --add-data "icon.ico;." --add-data "logo_automacao2000.png;."
-          --collect-all customtkinter --collect-all reportlab --hidden-import certifi
+          --collect-all customtkinter --collect-all reportlab --collect-all pymssql --hidden-import certifi
           nfce_manager_fixed.py
 
       - name: Instalar o Inno Setup

@@ -4,3 +4,4 @@ reportlab
 certifi
 packaging
 pyinstaller
+pymssql>=2.3.2
