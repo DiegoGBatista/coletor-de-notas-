@@ -1304,12 +1304,13 @@ class ListadorNFCe:
         col_pasta = coluna("DE ONDE BUSCAR OS XMLS")
         col_pasta.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.seg_origem = ctk.CTkSegmentedButton(
-            col_pasta, values=["Esta máquina", "Servidor"], command=self._trocar_origem, height=28,
+            col_pasta, values=["Esta máquina", "Servidor", "Banco de dados"], command=self._trocar_origem, height=28,
             fg_color=P.SURFACE_2, selected_color=P.ACCENT, selected_hover_color=P.ACCENT_HV,
             unselected_color=P.SURFACE_2, unselected_hover_color=P.BORDER, text_color=P.TEXT,
             font=self._fonte(11, "bold"))
         self.seg_origem.pack(anchor="w", pady=(4, 0))
-        self.seg_origem.set("Servidor" if self.config.get("origem") == "servidor" else "Esta máquina")
+        self.seg_origem.set({"servidor": "Servidor", "banco": "Banco de dados"}.get(
+            self.config.get("origem"), "Esta máquina"))
         linha = ctk.CTkFrame(col_pasta, fg_color="transparent")
         linha.pack(fill=tk.X, pady=(6, 0))
         self.entry_pasta = ctk.CTkEntry(linha, height=36, corner_radius=8, fg_color=P.INPUT, border_color=P.BORDER,
@@ -1318,6 +1319,10 @@ class ListadorNFCe:
         self.entry_pasta.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
         self.entry_pasta.insert(0, self._pasta_da_origem())
         self._atualizar_placeholder_origem()
+        if self._origem() == "banco":
+            self.entry_pasta.delete(0, tk.END)
+            self.entry_pasta.insert(0, "Lendo direto do banco (Configurações > Banco de Dados)")
+            self.entry_pasta.configure(state="disabled")
         ctk.CTkButton(linha, text="Procurar", width=84, height=36, corner_radius=8, command=self.selecionar_pasta,
                       fg_color=P.SURFACE, hover_color=P.SURFACE_2, text_color=P.TEXT, border_width=1,
                       border_color=P.BORDER, font=self._fonte(12, "bold")).pack(side=tk.LEFT)
@@ -1670,7 +1675,8 @@ class ListadorNFCe:
 
     # --- origem dos XMLs: esta máquina x servidor (pasta de rede) -------------------
     def _origem(self):
-        return "servidor" if self.config.get("origem") == "servidor" else "maquina"
+        o = self.config.get("origem")
+        return o if o in ("servidor", "banco") else "maquina"
 
     def _chave_pasta(self):
         return "pasta_xml_servidor" if self._origem() == "servidor" else "pasta_xml"
@@ -1679,6 +1685,8 @@ class ListadorNFCe:
         return self.config.get(self._chave_pasta(), "") or ""
 
     def _gravar_pasta_atual(self):
+        if self._origem() == "banco":
+            return                       # na origem "banco" não há pasta para guardar
         self.config[self._chave_pasta()] = self.entry_pasta.get().strip()
 
     def _atualizar_placeholder_origem(self):
@@ -1690,16 +1698,26 @@ class ListadorNFCe:
             pass
 
     def _trocar_origem(self, valor):
-        """Troca entre 'Esta máquina' e 'Servidor', guardando o caminho de cada um."""
+        """Troca entre 'Esta máquina', 'Servidor' (pasta de rede) e 'Banco de dados',
+        guardando o caminho de cada pasta."""
         self._gravar_pasta_atual()
-        self.config["origem"] = "servidor" if valor == "Servidor" else "maquina"
+        self.config["origem"] = {"Servidor": "servidor", "Banco de dados": "banco"}.get(valor, "maquina")
+        self.entry_pasta.configure(state="normal")
         self.entry_pasta.delete(0, tk.END)
+        if self._origem() == "banco":
+            self.entry_pasta.insert(0, "Lendo direto do banco (Configurações > Banco de Dados)")
+            self.entry_pasta.configure(state="disabled")
+            return
         texto = self._pasta_da_origem()
         if texto:
             self.entry_pasta.insert(0, texto)
         self._atualizar_placeholder_origem()
 
     def selecionar_pasta(self):
+        if self._origem() == "banco":
+            messagebox.showinfo("Banco de dados", "Nesta opção os XMLs são lidos direto do banco de dados.\n"
+                                "Escolha 'Esta máquina' ou 'Servidor' para usar uma pasta.")
+            return
         pasta = filedialog.askdirectory(initialdir=self.entry_pasta.get().strip() or None)
         if pasta:
             self.entry_pasta.delete(0, tk.END)
@@ -1778,6 +1796,8 @@ class ListadorNFCe:
             self._ler_campos_config()
         extra = (self.config.get("pasta_xml_cancelados") or "").strip()
         recursivo = bool(self.config.get("buscar_subpastas", True))
+        if self._origem() == "banco":
+            pasta, extra, recursivo = "Banco de dados (" + str(self.config.get("db_nome", "")) + ")", "", False
         self._busca_params = (pasta, extra, mes, ano, recursivo)
 
         self.btn_buscar.configure(state="disabled", text="Buscando...")
@@ -1799,6 +1819,12 @@ class ListadorNFCe:
             self.label_info.configure(text="Pronto")
 
         try:
+            if self._origem() == "banco":
+                # lê as notas do banco, grava os XMLs numa pasta de trabalho e segue como pasta normal
+                _upd(encontrados=0, processados=0, erros=0, pct=0.0)
+                pasta = self._materializar_banco(mes, ano, dlg, _upd)
+                self._busca_params = (pasta, "", mes, ano, False)
+                extra, recursivo = "", False
             if not pasta or not os.path.exists(pasta):
                 def _erro():
                     dlg.fechar()
@@ -1898,6 +1924,42 @@ class ListadorNFCe:
                 _restaurar()
             self.root.after(0, _falha)
             self.mostrar_erro("BUSCA", e, "Erro ao buscar arquivos")
+
+    def _materializar_banco(self, mes, ano, dlg, _upd):
+        """Origem 'Banco de dados': consulta cabeçalho + conteúdo do mês e grava cada XML numa
+        pasta de trabalho (data do arquivo = data de emissão). Devolve o caminho dessa pasta."""
+        cfg = dict(self.config)
+        destino = os.path.join(os.path.dirname(os.path.abspath(self.config_file)), "cache_banco",
+                               f"{int(ano)}-{int(mes):02d}")
+        if os.path.isdir(destino):
+            shutil.rmtree(destino, ignore_errors=True)
+        os.makedirs(destino, exist_ok=True)
+        conn, ph = conectar_banco(cfg)
+        try:
+            notas = consultar_notas_banco(cfg, conn, ph, mes, ano)
+            faixas = getattr(self, "_faixas_numeros", None)
+            if faixas is not None:
+                notas = [n for n in notas if numero_confere(numero_da_chave(n["chave"]), faixas)]
+            total, erros, gravados = max(len(notas), 1), 0, 0
+            for i, nota in enumerate(notas, 1):
+                if dlg.cancelado:
+                    break
+                try:
+                    dados = xml_do_banco(cfg, conn, ph, nota)
+                    cam = os.path.join(destino, nota["chave"] + "-nfe.xml")
+                    with open(cam, "wb") as f:
+                        f.write(dados)
+                    if isinstance(nota["data"], datetime):
+                        ts = nota["data"].timestamp()
+                        os.utime(cam, (ts, ts))
+                    gravados += 1
+                except Exception:
+                    erros += 1
+                if i % 10 == 0 or i == len(notas):
+                    _upd(encontrados=gravados, processados=i, erros=erros, pct=i / total * 0.5)
+        finally:
+            conn.close()
+        return destino
 
     def _notas_para_envio(self):
         """Só entram em ZIP/e-mail as notas AUTORIZADAS, CANCELADAS e em CONTINGÊNCIA."""
@@ -2419,6 +2481,10 @@ class ListadorNFCe:
     def conciliar_banco_thread(self):
         """Compara as notas do banco (mês/ano da última busca) com os XMLs da pasta e
         oferece recuperar do banco os que estão faltando."""
+        if self._origem() == "banco":
+            messagebox.showinfo("Conciliação", "Nesta opção os XMLs já são lidos direto do banco de dados, "
+                                "então não há nada a conciliar.")
+            return
         if not getattr(self, "_busca_feita", False):
             messagebox.showwarning("Aviso", "Faça a busca de XMLs primeiro (botão Buscar XMLs).")
             return
