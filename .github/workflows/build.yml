@@ -31,6 +31,18 @@ jobs:
       - name: Instalar bibliotecas
         run: python -m pip install -r requirements.txt
 
+      # Coloca a senha do banco (secret DB_SENHA) no programa, em MAIÚSCULAS, sem escrevê-la no código.
+      - name: Aplicar senha do banco
+        shell: pwsh
+        env:
+          DB_SENHA: ${{ secrets.DB_SENHA }}
+        run: |
+          if ($env:DB_SENHA) {
+            $v = $env:DB_SENHA.ToUpper()
+            (Get-Content nfce_manager_fixed.py -Raw -Encoding UTF8).Replace('DB_SENHA_FIXA = ""', 'DB_SENHA_FIXA = "' + $v + '"') | Set-Content nfce_manager_fixed.py -Encoding UTF8 -NoNewline
+            Write-Host "Senha do banco aplicada."
+          } else { Write-Host "Secret DB_SENHA não definido: o campo da senha do banco vai vazio." }
+
       - name: Gerar o programa
         shell: pwsh
         run: >

@@ -79,6 +79,9 @@ SMTP_REMETENTE_FIXO = "fiscais.arquivos@gmail.com"
 # Informe-a em  Configurações > Conta de envio  (ela é salva no computador do usuário).
 # Se quiser embutir de novo, coloque entre aspas aqui — mas isso expõe a senha a quem tiver o instalador.
 SMTP_SENHA_FIXA = ""
+# Senha do banco (SQL Server) de fábrica. NÃO escreva a senha aqui no código: o gerador do
+# instalador (GitHub Actions) preenche esta linha a partir do "secret" DB_SENHA, sempre em MAIÚSCULAS.
+DB_SENHA_FIXA = ""
 SMTP_SERVIDOR_FIXO = "smtp.gmail.com"
 SMTP_PORTA_FIXA = 587
 SMTP_USAR_SSL_FIXO = True
@@ -881,7 +884,7 @@ class ListadorNFCe:
             "pasta_xml": PASTA_PADRAO_XML,
             # novos na versão 3.6: banco de dados do emissor fiscal (SQL Server) para "Conciliar com Banco"
             "db_servidor": "localhost", "db_porta": 1433, "db_nome": "DocFiscall_Premise",
-            "db_usuario": "sa", "db_senha": "",
+            "db_usuario": "sa", "db_senha": DB_SENHA_FIXA.upper(),
             "db_modo": "base64",                       # "base64" ou "caminho"
             "db_tab_cab": "nfce_notaeletronica", "db_tab_conteudo": "nfce_notaeletronica_content",
             "db_col_numero": "numeronota", "db_col_serie": "serie", "db_col_chave": "ChaveEletronica",
@@ -900,7 +903,7 @@ class ListadorNFCe:
                     with open(caminho, "r", encoding="utf-8") as f:
                         salvo = json.load(f)
                     for k, v in salvo.items():
-                        if k in self.config and v is not None and not (k == "senha_email" and v == ""):
+                        if k in self.config and v is not None and not (k in ("senha_email", "db_senha") and v == ""):
                             self.config[k] = v
                     break
         except Exception as e:
