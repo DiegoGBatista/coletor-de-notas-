@@ -1,13 +1,11 @@
 ﻿; Instalador do Coletor de Notas Fiscais — compile com o Inno Setup 6
 #define MyAppName "Coletor de Notas Fiscais"
-#define MyAppVersion "3.6"
+#define MyAppVersion "3.7"
 #define MyAppExeName "Coletor de Notas Fiscais.exe"
 
 [Setup]
-; >>> IMPORTANTE: para esta versão ATUALIZAR a que já está instalada, troque o AppId abaixo
-; >>> pelo AppId do instalador antigo (veja o LEIA-ME.txt). Se deixar este, ela será instalada
-; >>> como um programa novo (desinstale a versão antiga antes).
-AppId={{1D42AD85-8DE0-4F18-A5F6-D19F16ACE845}
+; Mesmo AppId das versões 3.0/3.4 para atualizar a instalação existente sem duplicar.
+AppId={{C8E3A4B2-1234-4567-89AB-CDEF12345678}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher=Automação 2000
@@ -30,6 +28,9 @@ Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortugue
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+
+[InstallDelete]
+Type: files; Name: "{app}\Coletor_de_Notas_Fiscais.exe"
 
 [Files]
 Source: "dist\Coletor de Notas Fiscais\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

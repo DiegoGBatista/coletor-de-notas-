@@ -86,7 +86,7 @@ SMTP_SERVIDOR_FIXO = "smtp.gmail.com"
 SMTP_PORTA_FIXA = 587
 SMTP_USAR_SSL_FIXO = True
 
-APP_VERSION = "3.6"
+APP_VERSION = "3.7"
 GITHUB_REPO = "DiegoGBatista/coletor-de-notas-"
 APP_MUTEX_NAME = "ColetorNotasFiscaisMutex"
 _mutex_handle = None
@@ -185,11 +185,47 @@ def parsear_destinatarios(raw):
     return enderecos
 
 
+def _classificar_erro_banco(exc):
+    """Classifica exceções de SQL Server (pymssql / pyodbc) em mensagens amigáveis."""
+    mod = getattr(type(exc), "__module__", "") or ""
+    nome = type(exc).__name__
+    txt = str(exc)
+    low = txt.lower()
+    is_db = mod.startswith("pymssql") or mod.startswith("pyodbc")
+    if not is_db:
+        return None
+    if ("18456" in txt or "falha de logon" in low or "login failed" in low
+            or "4060" in txt or "cannot open database" in low):
+        return ("O banco de dados recusou o login ou o nome do banco não existe. "
+                "Confira servidor, nome do banco, usuário e senha em Configurações > Banco de Dados.",
+                "BANCO-LOGIN")
+    if (nome == "InterfaceError" or "20002" in txt or "20009" in txt
+            or "adaptive server" in low or "tds server" in low
+            or "unable to connect" in low or "timed out" in low or "08001" in txt):
+        return ("Não foi possível conectar ao servidor de banco de dados. "
+                "Confira servidor/porta em Configurações > Banco de Dados e se o SQL Server está ativo na rede.",
+                "BANCO-CONEXAO")
+    if (nome == "ProgrammingError" or "invalid object name" in low
+            or "invalid column name" in low or "nome de objeto inválido" in low
+            or "nome de coluna inválido" in low):
+        return ("A consulta ao banco de dados falhou — confira os nomes de tabela e colunas "
+                "em Configurações > Banco de Dados.", "BANCO-CONSULTA")
+    if nome == "OperationalError":
+        return ("Não foi possível conectar ou autenticar no banco de dados. "
+                "Confira servidor, porta, usuário, senha e nome do banco em Configurações > Banco de Dados.",
+                "BANCO-LOGIN")
+    return ("Ocorreu um erro ao acessar o banco de dados. Confira as configurações em Banco de Dados.",
+            "BANCO-GERAL")
+
+
 def classificar_erro(exc):
     """Traduz qualquer exceção para (mensagem_amigavel, codigo_curto).
 
     A mensagem é curta e sem jargão técnico; o código serve para o suporte
     identificar o problema rapidamente."""
+    erro_banco = _classificar_erro_banco(exc)
+    if erro_banco is not None:
+        return erro_banco
     if isinstance(exc, smtplib.SMTPAuthenticationError):
         return ("Não foi possível entrar na conta de e-mail. Confira o e-mail e a "
                 "senha de aplicativo em Configurações.", "EMAIL-AUTH")
@@ -377,30 +413,107 @@ def _ident(nome):
     return ".".join("[" + p + "]" for p in partes)
 
 
+def _normalizar_servidor_db(servidor):
+    """Ajusta '.' ou '(local)' (inclusive com instância) para 'localhost' no pymssql."""
+    s = str(servidor or "").strip() or "localhost"
+    if s in (".", "(local)"):
+        return "localhost"
+    if s.startswith(".\\"):
+        return "localhost\\" + s[2:]
+    if s.lower().startswith("(local)\\"):
+        return "localhost\\" + s[8:]
+    return s
+
+
+def _parse_porta_db(valor):
+    try:
+        p = int(str(valor or "").strip() or 1433)
+        return p if 1 <= p <= 65535 else 1433
+    except (ValueError, TypeError):
+        return 1433
+
+
+def _parse_data_db(valor, xml_bytes=None):
+    """Converte data vinda do banco (datetime/date/str) ou do próprio XML em datetime."""
+    if isinstance(valor, datetime):
+        return valor
+    if hasattr(valor, "year") and hasattr(valor, "month") and hasattr(valor, "day"):
+        return datetime(valor.year, valor.month, valor.day)
+    if isinstance(valor, str) and valor.strip():
+        txt = valor.strip()
+        try:
+            return datetime.fromisoformat(txt[:19])
+        except Exception:
+            pass
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y"):
+            try:
+                return datetime.strptime(txt[:len(fmt) + 2].strip(), fmt)
+            except Exception:
+                continue
+    if xml_bytes:
+        try:
+            raiz = ET.fromstring(xml_bytes)
+            for tag in (".//{*}ide/{*}dhEmi", ".//{*}ide/{*}dEmi", ".//{*}dhEvento"):
+                el = raiz.find(tag)
+                if el is not None and el.text:
+                    return datetime.fromisoformat(el.text.strip()[:19])
+        except Exception:
+            pass
+    return None
+
+
 def conectar_banco(cfg):
     """Abre a conexão com o SQL Server. Devolve (conexao, marcador_de_parametro)."""
-    servidor = str(cfg.get("db_servidor", "")).strip() or "localhost"
-    porta = int(cfg.get("db_porta") or 1433)
+    servidor_raw = str(cfg.get("db_servidor", "")).strip() or "localhost"
+    servidor = _normalizar_servidor_db(servidor_raw)
+    porta = _parse_porta_db(cfg.get("db_porta"))
     banco = str(cfg.get("db_nome", "")).strip()
     usuario = str(cfg.get("db_usuario", "")).strip()
     senha = str(cfg.get("db_senha", ""))
-    try:
-        import pymssql
-        conn = pymssql.connect(server=servidor, port=str(porta), user=usuario, password=senha,
-                               database=banco, login_timeout=10, timeout=120, charset="UTF-8")
-        return conn, "%s"
-    except ImportError:
-        pass
+    tem_instancia = "\\" in servidor
+    # Se usuário estiver em branco e pyodbc estiver disponível, tenta Autenticação do Windows primeiro
+    if usuario:
+        try:
+            import pymssql
+            kw = dict(server=servidor, user=usuario, password=senha, database=banco,
+                      login_timeout=10, timeout=120)
+            if not tem_instancia:
+                kw["port"] = str(porta)
+            try:
+                conn = pymssql.connect(**kw, charset="UTF-8")
+            except Exception:
+                conn = pymssql.connect(**kw)
+            return conn, "%s"
+        except ImportError:
+            pass
+    else:
+        try:
+            import pymssql
+            kw = dict(server=servidor, database=banco, login_timeout=10, timeout=120)
+            if not tem_instancia:
+                kw["port"] = str(porta)
+            conn = pymssql.connect(**kw)
+            return conn, "%s"
+        except Exception:
+            pass
     try:
         import pyodbc
     except ImportError:
+        if not usuario:
+            try:
+                import pymssql  # noqa: F401
+            except ImportError:
+                raise RuntimeError("Driver do banco não encontrado (pymssql/pyodbc). Reinstale o programa.")
+            raise RuntimeError("Informe o Usuário e Senha do SQL Server em Configurações > Banco de Dados.")
         raise RuntimeError("Driver do banco não encontrado (pymssql/pyodbc). Reinstale o programa.")
     drivers = [d for d in pyodbc.drivers() if "SQL Server" in d]
     if not drivers:
         raise RuntimeError("Nenhum driver ODBC do SQL Server instalado neste computador.")
     drivers.sort(reverse=True)
-    cs = ("DRIVER={" + drivers[0] + "};SERVER=" + servidor + "," + str(porta) + ";DATABASE=" + banco +
-          ";UID=" + usuario + ";PWD=" + senha + ";TrustServerCertificate=yes;")
+    srv_odbc = servidor_raw if tem_instancia else f"{servidor_raw},{porta}"
+    auth_part = (f"UID={usuario};PWD={senha};" if usuario else "Trusted_Connection=yes;")
+    cs = (f"DRIVER={{{drivers[0]}}};SERVER={srv_odbc};DATABASE={banco};"
+          + auth_part + "TrustServerCertificate=yes;")
     return pyodbc.connect(cs, timeout=10), "?"
 
 
@@ -413,7 +526,8 @@ def consultar_notas_banco(cfg, conn, ph, mes, ano):
             _ident(c["db_col_data"]), _ident(c["db_col_valor"])]
     usa_caminho = c.get("db_modo") == "caminho"
     if usa_caminho:
-        cols.append(_ident(c["db_col_caminho"]))
+        col_cam = (c.get("db_col_caminho") or "").strip() or (c.get("db_col_xml") or "").strip()
+        cols.append(_ident(col_cam))
     dcol = _ident(c["db_col_data"])
     sql = ("SELECT " + ", ".join(cols) + " FROM " + _ident(c["db_tab_cab"]) +
            " WHERE " + dcol + " >= " + ph + " AND " + dcol + " < " + ph)
@@ -433,6 +547,22 @@ def consultar_notas_banco(cfg, conn, ph, mes, ano):
     return notas
 
 
+def _decodificar_xml_banco(valor):
+    if not valor:
+        return None
+    bruto = valor if isinstance(valor, (bytes, bytearray)) else str(valor).encode("utf-8")
+    bruto = bytes(bruto).strip()
+    if bruto.lstrip(b"\xef\xbb\xbf").startswith(b"<"):
+        return bruto
+    try:
+        dec = base64.b64decode(bruto, validate=False)
+    except Exception:
+        return None
+    if dec.lstrip(b"\xef\xbb\xbf").startswith(b"<"):
+        return dec
+    return None
+
+
 def xml_do_banco(cfg, conn, ph, nota):
     """Devolve os bytes do XML de uma nota (modo base64 no banco, ou cópia do arquivo)."""
     if cfg.get("db_modo") == "caminho":
@@ -441,27 +571,29 @@ def xml_do_banco(cfg, conn, ph, nota):
             raise FileNotFoundError("Arquivo não encontrado: " + str(cam))
         with open(cam, "rb") as f:
             return f.read()
+    col_join = str(cfg.get("db_col_join") or "").strip()
+    col_chave = str(cfg.get("db_col_chave") or "").strip()
+    param = nota["chave"] if col_join.lower() == col_chave.lower() else nota["numero"]
     sql = ("SELECT " + _ident(cfg["db_col_xml"]) + " FROM " + _ident(cfg["db_tab_conteudo"]) +
-           " WHERE " + _ident(cfg["db_col_join"]) + " = " + ph)
+           " WHERE " + _ident(col_join) + " = " + ph)
     cur = conn.cursor()
     try:
-        cur.execute(sql, (nota["numero"],))
+        cur.execute(sql, (param,))
         linhas = cur.fetchall()
     finally:
         cur.close()
+    primeiro_valido = None
+    chave_bytes = str(nota.get("chave") or "").encode("ascii", "ignore")
     for (valor,) in linhas:
-        if not valor:
+        xml_bytes = _decodificar_xml_banco(valor)
+        if not xml_bytes:
             continue
-        bruto = valor if isinstance(valor, (bytes, bytearray)) else str(valor).encode("utf-8")
-        bruto = bytes(bruto).strip()
-        if bruto.lstrip(b"\xef\xbb\xbf").startswith(b"<"):
-            return bruto
-        try:
-            dec = base64.b64decode(bruto, validate=False)
-        except Exception:
-            continue
-        if dec.lstrip(b"\xef\xbb\xbf").startswith(b"<"):
-            return dec
+        if chave_bytes and chave_bytes in xml_bytes:
+            return xml_bytes
+        if primeiro_valido is None:
+            primeiro_valido = xml_bytes
+    if primeiro_valido is not None:
+        return primeiro_valido
     raise ValueError("XML não encontrado no banco para a nota " + str(nota["numero"]))
 
 
@@ -850,10 +982,14 @@ class ListadorNFCe:
         self.root.minsize(940, 580)
 
         # pastas de configuração
-        self.config_dir = os.path.join(os.environ.get("APPDATA", self.app_dir), "NFCe Manager")
+        appdata = os.environ.get("APPDATA", self.app_dir)
+        self.config_dir = os.path.join(appdata, "NFCe Manager")
         os.makedirs(self.config_dir, exist_ok=True)
         self.config_file = os.path.join(self.config_dir, "config_email.json")
-        self.config_files_legados = [os.path.join(self.app_dir, "config_email.json")]
+        self.config_files_legados = [
+            os.path.join(appdata, "Coletor de Notas Fiscais", "config_email.json"),
+            os.path.join(self.app_dir, "config_email.json"),
+        ]
 
         self.arquivos_encontrados = []
         self._destinatarios_envio = []
@@ -902,14 +1038,42 @@ class ListadorNFCe:
                 if os.path.exists(caminho):
                     with open(caminho, "r", encoding="utf-8") as f:
                         salvo = json.load(f)
+                    if not isinstance(salvo, dict):
+                        continue
+                    salvo = self._migrar_config_legada(salvo)
                     for k, v in salvo.items():
                         if k in self.config and v is not None and not (k in ("senha_email", "db_senha") and v == ""):
                             self.config[k] = v
                     break
         except Exception as e:
             print("Erro ao carregar configurações: ", e)
+        self.config["db_porta"] = _parse_porta_db(self.config.get("db_porta"))
         if not self.config.get("pasta_xml"):
             self.config["pasta_xml"] = PASTA_PADRAO_XML
+
+    @staticmethod
+    def _migrar_config_legada(salvo):
+        """Converte chaves usadas nas versões 3.0–3.4 para os nomes da versão 3.6."""
+        mapa = {
+            "db_host": "db_servidor",
+            "db_tabela_cabecalho": "db_tab_cab",
+            "db_tabela_conteudo": "db_tab_conteudo",
+            "db_coluna_numero": "db_col_numero",
+            "db_coluna_serie": "db_col_serie",
+            "db_coluna_chave": "db_col_chave",
+            "db_coluna_data": "db_col_data",
+            "db_coluna_valor": "db_col_valor",
+            "db_coluna_join": "db_col_join",
+            "db_coluna_xml": "db_col_xml",
+            "db_modo_xml": "db_modo",
+        }
+        out = dict(salvo)
+        for antiga, nova in mapa.items():
+            if antiga in out and nova not in out and out[antiga] is not None:
+                out[nova] = out[antiga]
+        if "origem" not in out and "buscar_da_pasta" in out:
+            out["origem"] = "maquina" if out["buscar_da_pasta"] else "banco"
+        return out
 
     def salvar_config(self):
         try:
@@ -1280,6 +1444,12 @@ class ListadorNFCe:
         """Troca a página visível e realça o item de menu correspondente."""
         if getattr(self, "pagina_atual", None) == chave:
             return
+        if getattr(self, "pagina_atual", None) == "arquivos" and hasattr(self, "entry_pasta"):
+            self._gravar_pasta_atual()
+            self._sincronizar_pastas_para_config()
+        elif getattr(self, "pagina_atual", None) == "config" and hasattr(self, "entry_pasta_local_cfg"):
+            self._ler_campos_config()
+            self._sincronizar_pasta_para_arquivos()
         for k, frame in self.paginas.items():
             frame.pack_forget()
         self.paginas[chave].pack(fill=tk.BOTH, expand=True)
@@ -1567,7 +1737,7 @@ class ListadorNFCe:
         self._campos_db["db_col_xml"] = campo(sb, "COLUNA DO XML (BASE64)", "db_col_xml")
         self._campos_db["db_col_caminho"] = campo(
             sb, "COLUNA DO CAMINHO DO ARQUIVO — só no modo caminho", "db_col_caminho",
-            ajuda="Coluna da tabela de cabeçalho com o caminho do .xml no disco.")
+            ajuda="Coluna da tabela de cabeçalho com o caminho do .xml no disco (se vazio, usa a coluna do XML acima).")
         ctk.CTkButton(sb, text="Testar Conexão com o Banco", height=38, corner_radius=8,
                       command=self.testar_banco_thread, fg_color=P.SURFACE_2, hover_color=P.BORDER,
                       text_color=P.TEXT, font=self._fonte(12, "bold")).pack(anchor="w", padx=22, pady=(16, 12))
@@ -1588,8 +1758,37 @@ class ListadorNFCe:
 
         # --- Pastas (novo na 3.1)
         s = nova_secao("Pastas das notas", "Onde o programa procura as notas autorizadas e canceladas.")
-        self.entry_pasta_cancelados = campo(
-            s, "PASTA DAS NOTAS CANCELADAS (OPCIONAL)", "pasta_xml_cancelados",
+
+        def campo_pasta(rotulo, var_key, ajuda=None):
+            ctk.CTkLabel(s, text=rotulo, text_color=P.TEXT_SUB, font=self._fonte(10, "bold")).pack(
+                anchor="w", padx=22, pady=(8, 0))
+            linha_p = ctk.CTkFrame(s, fg_color="transparent")
+            linha_p.pack(fill=tk.X, padx=22, pady=(4, 0))
+            ent = ctk.CTkEntry(linha_p, height=36, corner_radius=8, fg_color=P.INPUT, border_color=P.BORDER,
+                               text_color=P.TEXT, font=self._fonte(12))
+            ent.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+            ent.insert(0, str(self.config.get(var_key, "") or ""))
+
+            def _escolher():
+                p = filedialog.askdirectory(initialdir=ent.get().strip() or None)
+                if p:
+                    ent.delete(0, tk.END)
+                    ent.insert(0, os.path.normpath(p))
+
+            ctk.CTkButton(linha_p, text="Procurar", width=84, height=36, corner_radius=8, command=_escolher,
+                          fg_color=P.SURFACE, hover_color=P.SURFACE_2, text_color=P.TEXT, border_width=1,
+                          border_color=P.BORDER, font=self._fonte(12, "bold")).pack(side=tk.LEFT)
+            if ajuda:
+                ctk.CTkLabel(s, text=ajuda, text_color=P.TEXT_SUB, font=self._fonte(11)).pack(
+                    anchor="w", padx=22, pady=(4, 0))
+            return ent
+
+        self.entry_pasta_local_cfg = campo_pasta("PASTA LOCAL (ESTA MÁQUINA)", "pasta_xml")
+        self.entry_pasta_srv_cfg = campo_pasta(
+            "PASTA DO SERVIDOR / REDE (OPCIONAL)", "pasta_xml_servidor",
+            ajuda="Ex.: \\\\SERVIDOR\\CUSTODIA\\NFCE\\XML (usada quando a origem 'Servidor' está selecionada).")
+        self.entry_pasta_cancelados = campo_pasta(
+            "PASTA DAS NOTAS CANCELADAS (OPCIONAL)", "pasta_xml_cancelados",
             ajuda="Deixe em branco se as canceladas ficam na mesma pasta dos XMLs (ou em uma subpasta dela).")
         self.var_subpastas = tk.BooleanVar(value=bool(self.config.get("buscar_subpastas", True)))
         ctk.CTkCheckBox(s, text="Procurar também dentro das subpastas", variable=self.var_subpastas,
@@ -1690,7 +1889,25 @@ class ListadorNFCe:
     def _gravar_pasta_atual(self):
         if self._origem() == "banco":
             return                       # na origem "banco" não há pasta para guardar
-        self.config[self._chave_pasta()] = self.entry_pasta.get().strip()
+        val = self.entry_pasta.get().strip()
+        if self._origem() == "maquina" and not val:
+            val = PASTA_PADRAO_XML
+        self.config[self._chave_pasta()] = val
+        self._sincronizar_pastas_para_config()
+
+    def _sincronizar_pastas_para_config(self):
+        if hasattr(self, "entry_pasta_local_cfg"):
+            self.entry_pasta_local_cfg.delete(0, tk.END)
+            self.entry_pasta_local_cfg.insert(0, self.config.get("pasta_xml", "") or "")
+        if hasattr(self, "entry_pasta_srv_cfg"):
+            self.entry_pasta_srv_cfg.delete(0, tk.END)
+            self.entry_pasta_srv_cfg.insert(0, self.config.get("pasta_xml_servidor", "") or "")
+
+    def _sincronizar_pasta_para_arquivos(self):
+        if hasattr(self, "entry_pasta") and self._origem() != "banco":
+            self.entry_pasta.configure(state="normal")
+            self.entry_pasta.delete(0, tk.END)
+            self.entry_pasta.insert(0, self._pasta_da_origem())
 
     def _atualizar_placeholder_origem(self):
         try:
@@ -1726,6 +1943,7 @@ class ListadorNFCe:
             self.entry_pasta.delete(0, tk.END)
             self.entry_pasta.insert(0, os.path.normpath(pasta))
             self._gravar_pasta_atual()
+            self._sincronizar_pastas_para_config()
 
     def _mes_ano(self):
         """Devolve (numero_do_mes, nome_do_mes, ano) conforme os seletores da tela."""
@@ -1768,14 +1986,15 @@ class ListadorNFCe:
             pass
         c["email_destinatario"] = self.entry_destinatario.get().strip()
         c["usar_ssl"] = bool(self.var_ssl.get())
+        if hasattr(self, "entry_pasta_local_cfg"):
+            c["pasta_xml"] = self.entry_pasta_local_cfg.get().strip() or PASTA_PADRAO_XML
+        if hasattr(self, "entry_pasta_srv_cfg"):
+            c["pasta_xml_servidor"] = self.entry_pasta_srv_cfg.get().strip()
         c["pasta_xml_cancelados"] = self.entry_pasta_cancelados.get().strip()
         c["buscar_subpastas"] = bool(self.var_subpastas.get())
         if hasattr(self, "entry_db_servidor"):
-            c["db_servidor"] = self.entry_db_servidor.get().strip()
-            try:
-                c["db_porta"] = int(self.entry_db_porta.get().strip())
-            except ValueError:
-                pass
+            c["db_servidor"] = self.entry_db_servidor.get().strip() or "localhost"
+            c["db_porta"] = _parse_porta_db(self.entry_db_porta.get())
             for chave, ent in self._campos_db.items():
                 c[chave] = ent.get().strip()
             c["db_senha"] = self.entry_db_senha.get()
@@ -1828,7 +2047,13 @@ class ListadorNFCe:
                 pasta = self._materializar_banco(mes, ano, dlg, _upd)
                 self._busca_params = (pasta, "", mes, ano, False)
                 extra, recursivo = "", False
-            if not pasta or not os.path.exists(pasta):
+            raizes = []
+            if pasta and os.path.isdir(pasta):
+                raizes.append(pasta)
+            if extra and os.path.isdir(extra) and (not pasta or os.path.normcase(os.path.abspath(extra)) !=
+                                                   os.path.normcase(os.path.abspath(pasta))):
+                raizes.append(extra)
+            if not raizes:
                 def _erro():
                     dlg.fechar()
                     if self._origem() == "servidor":
@@ -1839,21 +2064,23 @@ class ListadorNFCe:
                             "• se este computador está ligado à rede\n"
                             "• se a pasta está compartilhada e você tem permissão de leitura")
                     else:
-                        messagebox.showerror("Erro", "Pasta não encontrada")
+                        messagebox.showerror(
+                            "Erro",
+                            "Pasta não encontrada:\n" + (pasta or "(caminho vazio)"))
                     _restaurar()
                 self.root.after(0, _erro)
                 return
 
-            raizes = [pasta]
-            if extra and os.path.isdir(extra) and os.path.normcase(os.path.abspath(extra)) != \
-                    os.path.normcase(os.path.abspath(pasta)):
-                raizes.append(extra)
-
             # 1) lista os candidatos (.xml)
-            candidatos, vistos = [], set()
+            candidatos, erros, vistos = [], 0, set()
+
+            def _on_walk_err(_exc):
+                nonlocal erros
+                erros += 1
+
             for raiz in raizes:
                 if recursivo:
-                    for diretorio, _subs, nomes in os.walk(raiz):
+                    for diretorio, _subs, nomes in os.walk(raiz, onerror=_on_walk_err):
                         for nome in nomes:
                             if _xml_valido_nome(nome):
                                 candidatos.append(os.path.join(diretorio, nome))
@@ -1863,7 +2090,7 @@ class ListadorNFCe:
                             candidatos.append(os.path.join(raiz, nome))
 
             # 2) filtra por mês/ano e classifica
-            achados, erros, total = [], 0, max(len(candidatos), 1)
+            achados, total = [], max(len(candidatos), 1)
             for i, caminho in enumerate(candidatos, 1):
                 if dlg.cancelado:
                     break
@@ -1952,8 +2179,9 @@ class ListadorNFCe:
                     cam = os.path.join(destino, nota["chave"] + "-nfe.xml")
                     with open(cam, "wb") as f:
                         f.write(dados)
-                    if isinstance(nota["data"], datetime):
-                        ts = nota["data"].timestamp()
+                    dt_emi = _parse_data_db(nota.get("data"), dados)
+                    if dt_emi is not None:
+                        ts = dt_emi.timestamp()
                         os.utime(cam, (ts, ts))
                     gravados += 1
                 except Exception:
@@ -2555,8 +2783,8 @@ class ListadorNFCe:
                             if not os.path.exists(destino):
                                 with open(destino, "wb") as f:
                                     f.write(dados)
-                                dt = nota["data"]
-                                if isinstance(dt, datetime):
+                                dt = _parse_data_db(nota.get("data"), dados)
+                                if dt is not None:
                                     ts = dt.timestamp()
                                     os.utime(destino, (ts, ts))   # data do arquivo = data de emissão
                             ok += 1
@@ -2586,7 +2814,11 @@ class ListadorNFCe:
         threading.Thread(target=worker, daemon=True).start()
 
     def salvar_configuracoes(self):
+        if getattr(self, "pagina_atual", None) == "arquivos":
+            self._gravar_pasta_atual()
+            self._sincronizar_pastas_para_config()
         self._ler_campos_config()
+        self._sincronizar_pasta_para_arquivos()
         self.salvar_config()
         messagebox.showinfo("Config", "Salvo com sucesso!")
 
