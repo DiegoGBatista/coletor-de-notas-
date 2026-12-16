@@ -31,17 +31,26 @@ jobs:
       - name: Instalar bibliotecas
         run: python -m pip install -r requirements.txt
 
-      # Coloca a senha do banco (secret DB_SENHA) no programa, em MAIÚSCULAS, sem escrevê-la no código.
-      - name: Aplicar senha do banco
+      # Coloca a senha do banco (secret DB_SENHA) e opcionalmente a do e-mail (secret SMTP_SENHA)
+      # no programa, sem escrevê-las no código.
+      - name: Aplicar credenciais dos Secrets
         shell: pwsh
         env:
           DB_SENHA: ${{ secrets.DB_SENHA }}
+          SMTP_SENHA: ${{ secrets.SMTP_SENHA }}
         run: |
+          $conteudo = Get-Content nfce_manager_fixed.py -Raw -Encoding UTF8
           if ($env:DB_SENHA) {
             $v = $env:DB_SENHA.ToUpper()
-            (Get-Content nfce_manager_fixed.py -Raw -Encoding UTF8).Replace('DB_SENHA_FIXA = ""', 'DB_SENHA_FIXA = "' + $v + '"') | Set-Content nfce_manager_fixed.py -Encoding UTF8 -NoNewline
+            $conteudo = $conteudo.Replace('DB_SENHA_FIXA = ""', 'DB_SENHA_FIXA = "' + $v + '"')
             Write-Host "Senha do banco aplicada."
           } else { Write-Host "Secret DB_SENHA não definido: o campo da senha do banco vai vazio." }
+          if ($env:SMTP_SENHA) {
+            $s = $env:SMTP_SENHA.Replace(' ', '').Trim()
+            $conteudo = $conteudo.Replace('SMTP_SENHA_FIXA = ""', 'SMTP_SENHA_FIXA = "' + $s + '"')
+            Write-Host "Senha de aplicativo do e-mail aplicada."
+          }
+          $conteudo | Set-Content nfce_manager_fixed.py -Encoding UTF8 -NoNewline
 
       - name: Gerar o programa
         shell: pwsh
