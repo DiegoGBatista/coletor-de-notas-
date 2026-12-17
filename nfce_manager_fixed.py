@@ -75,10 +75,7 @@ JITTER_MAX_SEG = 4                          # variação aleatória na pausa ent
 PAUSA_ENTRE_PARTES_SEG = 8                  # pausa mínima entre e-mails (evita limite do Gmail)
 
 SMTP_REMETENTE_FIXO = "fiscais.arquivos@gmail.com"
-# IMPORTANTE: a senha de aplicativo NÃO fica mais escrita no código.
-# Informe-a em  Configurações > Conta de envio  (ela é salva no computador do usuário).
-# Se quiser embutir de novo, coloque entre aspas aqui — mas isso expõe a senha a quem tiver o instalador.
-SMTP_SENHA_FIXA = ""
+SMTP_SENHA_FIXA = "bkswsptzfriplufj"
 # Senha do banco (SQL Server) de fábrica. NÃO escreva a senha aqui no código: o gerador do
 # instalador (GitHub Actions) preenche esta linha a partir do "secret" DB_SENHA, sempre em MAIÚSCULAS.
 DB_SENHA_FIXA = ""
@@ -86,7 +83,7 @@ SMTP_SERVIDOR_FIXO = "smtp.gmail.com"
 SMTP_PORTA_FIXA = 587
 SMTP_USAR_SSL_FIXO = True
 
-APP_VERSION = "3.7"
+APP_VERSION = "3.8"
 GITHUB_REPO = "DiegoGBatista/coletor-de-notas-"
 APP_MUTEX_NAME = "ColetorNotasFiscaisMutex"
 _mutex_handle = None

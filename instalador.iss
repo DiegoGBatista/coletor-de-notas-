@@ -1,6 +1,6 @@
 ﻿; Instalador do Coletor de Notas Fiscais — compile com o Inno Setup 6
 #define MyAppName "Coletor de Notas Fiscais"
-#define MyAppVersion "3.7"
+#define MyAppVersion "3.8"
 #define MyAppExeName "Coletor de Notas Fiscais.exe"
 
 [Setup]
